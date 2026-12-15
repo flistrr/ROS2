@@ -1,7 +1,12 @@
 // Тестова прошивка плати робота (ESP32 DevKit V1 + 4 x TB6612 + TXS0108E + ACS712).
 // Піни взято зі схеми ros2/main.kicad_sch (гілка test_no_grnd).
 //
+// Після ввімкнення (через 3 с) мотори крутяться по черзі по колу, доки не натиснеш s:
+//   праворуч зверху (M4) → праворуч знизу (M3) → ліворуч зверху (M1) → ліворуч знизу (M2),
+//   кожен: вперед 2 с, пауза, назад 2 с, пауза. «Зверху» = край плати біля TXS0108E (як у KiCad).
+//
 // Команди в Serial Monitor (115200, кінець рядка — будь-який):
+//   c      — увімк/вимк циклічне крутіння по черзі
 //   a      — автотест: кожен мотор по черзі вперед 1.5 с, пауза, назад 1.5 с; друк приростів енкодерів
 //   1..4   — вибрати мотор        f / r — крутити вибраний вперед / назад     s — стоп усіх
 //   + / -  — шпаруватість ±10 %   e — увімк/вимк безперервний друк енкодерів   z — обнулити лічильники
@@ -14,11 +19,15 @@
 // Увага: мережі M2_* виведені на роз'єми J_M3_*, а M3_* — на J_M2_*.
 struct Motor { const char *name; uint8_t in1, in2, encA, encB; };
 static const Motor M[4] = {
-  {"M1 (роз'єми J_M1)", 19, 21,  4, 16},
-  {"M2 (роз'єми J_M3)", 22, 23, 17, 18},
-  {"M3 (роз'єми J_M2)", 26, 25, 34, 35},   // 34/35 — лише вхід, підтяжку дає TXS0108E
-  {"M4 (роз'єми J_M4)", 14, 27, 32, 33},
+  {"M1 ліворуч зверху (J_M1)", 19, 21,  4, 16},
+  {"M2 ліворуч знизу (J_M3)",  22, 23, 17, 18},
+  {"M3 праворуч знизу (J_M2)", 26, 25, 34, 35},   // 34/35 — лише вхід, рівень дає TXS0108E
+  {"M4 праворуч зверху (J_M4)", 14, 27, 32, 33},
 };
+// Порядок циклу: праворуч зверху, праворуч знизу, ліворуч зверху, ліворуч знизу
+static const int CYCLE_ORDER[4] = {3, 2, 0, 1};
+static const bool CYCLE_ON_BOOT = true;
+static const uint32_t RUN_MS = 2000, PAUSE_MS = 700;
 static const uint8_t PIN_STBY = 2;     // STBY усіх TB6612 (після reset — pull-down)
 static const uint8_t PIN_TXS_OE = 13;  // OE TXS0108E (R3 100k на GND)
 static const uint8_t PIN_VBAT = 36;    // POWER+ через 30k/10k  -> x4
@@ -123,8 +132,39 @@ static void autoTest() {
   Serial.println("Запиши, яке фізичне колесо (FL/FR/RL/RR) крутилось для кожного M.\n");
 }
 
+// ---------- цикл «по черзі» без блокування (s зупиняє будь-коли) ----------
+static bool cycling = false;
+static int cycIdx = 0, cycPhase = 0;      // фази: 0 вперед, 1 пауза, 2 назад, 3 пауза
+static uint32_t cycT0 = 0;
+static int32_t cycCnt0 = 0;
+
+static void cycleStart() { cycling = true; cycIdx = 0; cycPhase = -1; cycT0 = 0; Serial.println("Цикл по черзі: старт (s — стоп)"); }
+static void cycleStop()  { cycling = false; stopAll(); }
+
+static void cycleUpdate() {
+  if (!cycling) return;
+  static const uint32_t DUR[4] = {RUN_MS, PAUSE_MS, RUN_MS, PAUSE_MS};
+  if (cycPhase >= 0 && millis() - cycT0 < DUR[cycPhase]) return;
+  int m = CYCLE_ORDER[cycIdx];
+  if (cycPhase == 0 || cycPhase == 2) {                       // кінець руху — звіт по енкодеру
+    stopAll();
+    int32_t d = readCnt(m) - cycCnt0;
+    Serial.printf("   енкодер %+ld імп.%s\n", (long)d, d == 0 ? "  <-- НЕМАЄ ІМПУЛЬСІВ" : "");
+  }
+  cycPhase = (cycPhase + 1) % 4;
+  if (cycPhase == 0 && cycT0 != 0) { cycIdx = (cycIdx + 1) % 4; m = CYCLE_ORDER[cycIdx]; }
+  cycT0 = millis();
+  if (cycPhase == 0 || cycPhase == 2) {
+    int dir = cycPhase == 0 ? +1 : -1;
+    cycCnt0 = readCnt(m);
+    digitalWrite(PIN_STBY, HIGH);
+    motorSet(m, dir, duty);
+    Serial.printf("%s %s, ШІМ %lu%%\n", M[m].name, dir > 0 ? "ВПЕРЕД" : "НАЗАД", (unsigned long)(duty * 100 / 255));
+  }
+}
+
 static void help() {
-  Serial.println("a автотест | 1..4 мотор | f вперед | r назад | s стоп | +/- ШІМ | e потік енкодерів | z нуль | v живлення");
+  Serial.println("c цикл по черзі | a автотест | 1..4 мотор | f вперед | r назад | s стоп | +/- ШІМ | e енкодери | z нуль | v живлення");
 }
 
 void setup() {
@@ -147,13 +187,20 @@ void setup() {
   Serial.println("\nТест плати робота. Мотори вимкнені (STBY = LOW).");
   help();
   printPower();
+  if (CYCLE_ON_BOOT) {
+    Serial.println("Через 3 с мотори почнуть крутитися по черзі. Колеса — над столом!");
+    delay(3000);
+    cycleStart();
+  }
 }
 
 void loop() {
   static uint32_t tPrint = 0;
   if (Serial.available()) {
     char c = Serial.read();
+    if (cycling && c != '+' && c != '-' && c != 'e' && c != 'v' && c > ' ') { cycleStop(); Serial.println("Цикл зупинено"); if (c == 'c' || c == 's') return; }
     switch (c) {
+      case 'c': cycleStart(); break;
       case 'a': autoTest(); break;
       case '1': case '2': case '3': case '4': stopAll(); sel = c - '1'; Serial.printf("вибрано %s\n", M[sel].name); break;
       case 'f': runSelected(+1); break;
@@ -168,5 +215,6 @@ void loop() {
       default: break;
     }
   }
+  cycleUpdate();
   if (stream && millis() - tPrint > 200) { tPrint = millis(); printCounts(); }
 }
