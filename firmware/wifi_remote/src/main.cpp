@@ -20,6 +20,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <driver/pcnt.h>
 #include "wifi_secrets.h"   // WIFI_SSID, WIFI_PASS (не в git; приклад — wifi_secrets.example.h)
 
 // ===================== налаштування =====================
@@ -45,7 +46,7 @@ static const int8_t ENC_FLIP = +1;
 static const uint8_t  MIN_DUTY = 60;     // з цього ШІМ мотор починає крутитися (0..255)
 static const float    ACCEL_S = 0.30f;   // розгін 0 -> 100 % за 0.3 с
 static const float    DECEL_S = 0.10f;   // гальмування 100 -> 0 % за 0.1 с
-static const uint32_t CMD_TIMEOUT_MS = 500;
+static const uint32_t CMD_TIMEOUT_MS = 1000;   // стільки без команд — стоп (Wi-Fi інколи затримує пакети)
 static const float    VBAT_LOW = 6.4f;   // 2S: попередження
 static const float    VBAT_EMPTY = 6.0f;
 
@@ -95,24 +96,47 @@ static void motorOut(int i, float cmd) {
   pwmWrite(M[i].in2, 2 * i + 1, d < 0 ? duty : 0);
 }
 
-// ===================== енкодери (квадратура x4, переривання) =====================
+// ===================== енкодери (апаратний лічильник PCNT, квадратура x4) =====================
+// PCNT рахує імпульси сам, без переривань: шум на лініях не «вішає» процесор.
 static volatile int32_t encCount[4];
-static volatile uint8_t encPrev[4];
-static const int8_t QTAB[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
-static void IRAM_ATTR encUpdate(int i) {
-  uint8_t ab = (digitalRead(M[i].encA) << 1) | digitalRead(M[i].encB);
-  encCount[i] += QTAB[(encPrev[i] << 2) | ab];
-  encPrev[i] = ab;
+static int16_t encRaw[4];
+static volatile bool encZeroReq = false;
+
+static void encInit() {
+  for (int i = 0; i < 4; i++) {
+    pcnt_unit_t u = (pcnt_unit_t)i;
+    pcnt_config_t c = {};
+    c.unit = u;
+    c.counter_h_lim = 32767; c.counter_l_lim = -32768;
+    c.channel = PCNT_CHANNEL_0;                       // фронти A, напрям за B
+    c.pulse_gpio_num = M[i].encA; c.ctrl_gpio_num = M[i].encB;
+    c.pos_mode = PCNT_COUNT_DEC; c.neg_mode = PCNT_COUNT_INC;
+    c.lctrl_mode = PCNT_MODE_REVERSE; c.hctrl_mode = PCNT_MODE_KEEP;
+    pcnt_unit_config(&c);
+    c.channel = PCNT_CHANNEL_1;                       // фронти B, напрям за A
+    c.pulse_gpio_num = M[i].encB; c.ctrl_gpio_num = M[i].encA;
+    c.pos_mode = PCNT_COUNT_INC; c.neg_mode = PCNT_COUNT_DEC;
+    pcnt_unit_config(&c);
+    pcnt_set_filter_value(u, 1023);                   // відкинути імпульси коротші ~12 мкс
+    pcnt_filter_enable(u);
+    pcnt_counter_pause(u); pcnt_counter_clear(u); pcnt_counter_resume(u);
+    encRaw[i] = 0;
+  }
 }
-static void IRAM_ATTR isr0() { encUpdate(0); }
-static void IRAM_ATTR isr1() { encUpdate(1); }
-static void IRAM_ATTR isr2() { encUpdate(2); }
-static void IRAM_ATTR isr3() { encUpdate(3); }
-static void (*const ISR[4])() = {isr0, isr1, isr2, isr3};
+// викликати часто (кожні 20 мс): переносить 16-бітний лічильник у 32-бітний
+static void encPoll() {
+  for (int i = 0; i < 4; i++) {
+    int16_t now; pcnt_get_counter_value((pcnt_unit_t)i, &now);
+    encCount[i] += (int16_t)(now - encRaw[i]);
+    encRaw[i] = now;
+  }
+  if (encZeroReq) { for (int i = 0; i < 4; i++) encCount[i] = 0; encZeroReq = false; }
+}
 static int32_t encValue(int i) { return encCount[i] * M[i].sign * ENC_FLIP; }
 
 // ===================== спільний стан =====================
 static volatile float cmdVx, cmdVy, cmdW, cmdScale = 0.5f;   // від сторінки
+static volatile int8_t cmdMotor = 0, cmdMotorDir = 0;        // тест одного колеса: 1..4, ±1
 static volatile uint32_t lastCmdMs;
 static float wheelOut[4];                // поточний вихід -1..1
 static float encRate[4];                 // імпульсів/с
@@ -135,21 +159,45 @@ static void controlTask(void *) {
     vTaskDelayUntil(&last, pdMS_TO_TICKS(20));
     const float dt = 0.02f;
     tick++;
+    encPoll();
 
-    bool stale = millis() - lastCmdMs > CMD_TIMEOUT_MS;
+    bool stale = lastCmdMs == 0 || millis() - lastCmdMs > CMD_TIMEOUT_MS;
     if (stale && !cmdStale) logf("Немає команд %lu мс — СТОП", (unsigned long)CMD_TIMEOUT_MS);
     if (!stale && cmdStale) logf("Пульт підключено");
     cmdStale = stale;
 
-    float vx = stale ? 0 : cmdVx, vy = stale ? 0 : cmdVy * STRAFE_SIGN, w = stale ? 0 : cmdW * TURN_SIGN;
-    // vx — вперед, vy — вліво, w — проти годинникової (вигляд зверху)
-    float t[4] = {vx - vy - w,    // M1 лівий передній
-                  vx + vy - w,    // M2 лівий задній
-                  vx - vy + w,    // M3 правий задній
-                  vx + vy + w};   // M4 правий передній
+    // Захист: після ввімкнення рух дозволено лише після першої команди «стоп» (усі нулі),
+    // щоб робот не поїхав сам від сторінки, відкритої з натиснутою кнопкою.
+    static bool armed = false;
+    static int lastAct = -1;
+    float cx = cmdVx, cy = cmdVy, cw = cmdW;
+    int8_t mi = cmdMotor, md = cmdMotorDir;
+    bool zeroCmd = fabsf(cx) < 0.01f && fabsf(cy) < 0.01f && fabsf(cw) < 0.01f && (mi == 0 || md == 0);
+    if (!armed && !stale && zeroCmd) { armed = true; logf("Пульт готовий"); }
+    bool go = !stale && armed;
+
+    float t[4] = {0, 0, 0, 0};
+    if (go && mi >= 1 && mi <= 4 && md) {
+      t[mi - 1] = md;                               // тест одного колеса
+    } else if (go) {
+      float vx = cx, vy = cy * STRAFE_SIGN, w = cw * TURN_SIGN;
+      // vx — вперед, vy — вліво, w — проти годинникової (вигляд зверху)
+      t[0] = vx - vy - w;    // M1 лівий передній
+      t[1] = vx + vy - w;    // M2 лівий задній
+      t[2] = vx - vy + w;    // M3 правий задній
+      t[3] = vx + vy + w;    // M4 правий передній
+    }
+    // лог лише коли змінюється дія
+    int act = !go || zeroCmd ? 0 : (mi && md) ? 100 + mi * 2 + (md > 0) : 1 + (int)(cx * 3 + 3) * 7 + (int)(cw * 3 + 3);
+    if (act != lastAct) {
+      if (act == 0) { if (lastAct > 0) logf("Стоп"); }
+      else if (act >= 100) logf("Тест колеса M%d %s", mi, md > 0 ? "вперед" : "назад");
+      else logf("Рух: вперед %.2f, поворот %.2f", cx, cw);
+      lastAct = act;
+    }
     float mx = 1.0f;
     for (int i = 0; i < 4; i++) mx = fmaxf(mx, fabsf(t[i]));
-    float sc = stale ? 0 : cmdScale;
+    float sc = go ? cmdScale : 0;
     bool any = false;
     for (int i = 0; i < 4; i++) {
       float target = t[i] / mx * sc, cur = wheelOut[i];
@@ -205,8 +253,8 @@ static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html lang="uk"><head><
 main{display:flex;flex-wrap:wrap;gap:12px;padding:12px}
 .card{background:#1b1b1b;border:1px solid #333;border-radius:10px;padding:12px;flex:1 1 300px}
 h3{margin:0 0 8px;font-size:15px;color:#aaa;font-weight:600}
-#joy{width:240px;height:240px;border-radius:50%;background:#262626;border:2px solid #444;position:relative;margin:8px auto;touch-action:none}
-#knob{width:80px;height:80px;border-radius:50%;background:#4a7;position:absolute;left:80px;top:80px;pointer-events:none}
+#pad{display:grid;grid-template-columns:repeat(3,84px);grid-template-rows:repeat(2,84px);gap:10px;justify-content:center;margin:10px 0}
+#pad button{font-size:34px;padding:0}
 .row{display:flex;gap:8px;justify-content:center;margin:8px 0}
 button{font-size:22px;padding:12px 18px;border-radius:8px;border:1px solid #555;background:#2a2a2a;color:#eee;touch-action:none}
 button.on{background:#4a7}
@@ -222,11 +270,11 @@ input[type=range]{width:100%}
 <div id="st">Підключення…</div>
 <main>
 <div class="card"><h3>Керування</h3>
- <div id="joy"><div id="knob"></div></div>
- <div class="row"><button id="ccw">⟲</button><button id="cw">⟳</button></div>
- <div>Швидкість: <b id="spv">50</b> %<input id="sp" type="range" min="10" max="100" value="50"></div>
+ <div id="pad"><span></span><button id="bf">▲</button><span></span>
+  <button id="bl">⟲</button><button id="bb">▼</button><button id="br">⟳</button></div>
+ <div>Швидкість: <b id="spv">70</b> %<input id="sp" type="range" min="30" max="100" step="5" value="70"></div>
  <button id="stop">СТОП (пробіл)</button>
- <small>Клавіатура: W A S D — рух, Q E — поворот. Відпустив — стоп.</small>
+ <small>Тримай кнопку — їде, відпустив — стоп. Клавіатура: W/↑ вперед, S/↓ назад, A/← поворот вліво, D/→ поворот вправо.</small>
 </div>
 <div class="card"><h3>Живлення</h3><div class="kv">
  <span>Батарея</span><span class="big" id="vb">–</span>
@@ -237,6 +285,7 @@ input[type=range]{width:100%}
  <span>Нуль ACS712</span><span id="az">–</span>
 </div></div>
 <div class="card"><h3>Колеса (вигляд зверху, перед — угорі)</h3><div id="robot"></div>
+ <small>Тест одного колеса: тримай ▲ / ▼ під назвою колеса.</small>
  <div class="row"><button id="zero" style="font-size:15px">Обнулити енкодери</button></div>
  <small>ШІМ — що подається на мотор; імп — лічильник енкодера; імп/с — швидкість.<br>При «вперед» усі імп/с мають бути додатні.</small>
 </div>
@@ -244,40 +293,37 @@ input[type=range]{width:100%}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let vx=0,vy=0,w=0,keys={},joy={x:0,y:0},rot=0,boot=null,since=0,reason='',busy=false,zeroReq=false;
+let vx=0,vy=0,w=0,mi=0,md=0,keys={},btn={x:0,w:0,m:0,d:0},boot=null,since=0,reason='',busy=false,zeroReq=false;
 const NAMES=['M1 лів. перед','M4 прав. перед','M2 лів. зад','M3 прав. зад'],ORD=[0,3,1,2];
-$('robot').innerHTML=ORD.map(i=>`<div class="wh"><b>${NAMES[ORD.indexOf(i)]}</b><div class="bar"><i id="b${i}"></i></div>ШІМ <span id="d${i}">0</span>%<br>імп <span id="c${i}">0</span><br>імп/с <span id="r${i}">0</span></div>`).join('');
+$('robot').innerHTML=ORD.map(i=>`<div class="wh"><b>${NAMES[ORD.indexOf(i)]}</b><div class="bar"><i id="b${i}"></i></div>ШІМ <span id="d${i}">0</span>%<br>імп <span id="c${i}">0</span><br>імп/с <span id="r${i}">0</span>
+ <div class="row" style="margin:6px 0 0"><button class="wt" id="t${i}f" style="font-size:16px;padding:6px 14px">▲</button><button class="wt" id="t${i}b" style="font-size:16px;padding:6px 14px">▼</button></div></div>`).join('');
 function addLog(t,c){const L=$('log'),d=document.createElement('div');d.textContent=t;if(c)d.className=c;L.appendChild(d);
  while(L.childNodes.length>1000)L.removeChild(L.firstChild);L.scrollTop=L.scrollHeight;}
-// джойстик
-const J=$('joy'),K=$('knob');
-function joyMove(e){const r=J.getBoundingClientRect(),R=r.width/2;let x=(e.clientX-r.left-R)/(R-40),y=(e.clientY-r.top-R)/(R-40);
- const m=Math.hypot(x,y);if(m>1){x/=m;y/=m;}joy={x,y};K.style.left=(80+x*(R-40))+'px';K.style.top=(80+y*(R-40))+'px';}
-function joyEnd(){joy={x:0,y:0};K.style.left='80px';K.style.top='80px';}
-J.addEventListener('pointerdown',e=>{J.setPointerCapture(e.pointerId);joyMove(e);});
-J.addEventListener('pointermove',e=>{if(e.buttons||e.pointerType=='touch')joyMove(e);});
-J.addEventListener('pointerup',joyEnd);J.addEventListener('pointercancel',joyEnd);
-function hold(id,v){const b=$(id);b.addEventListener('pointerdown',e=>{b.setPointerCapture(e.pointerId);rot=v;b.classList.add('on');});
- const up=()=>{rot=0;b.classList.remove('on');};b.addEventListener('pointerup',up);b.addEventListener('pointercancel',up);}
-hold('ccw',1);hold('cw',-1);
-function stopAll(){keys={};joyEnd();rot=0;}
+// кнопки: тримаєш — їде (тільки вперед/назад/поворот, без руху боком)
+function hold(id,x,w,m=0,d=0){const b=$(id);
+ b.addEventListener('pointerdown',e=>{try{b.setPointerCapture(e.pointerId);}catch(_){}btn={x,w,m,d};b.classList.add('on');tick(true);});
+ const up=()=>{btn={x:0,w:0,m:0,d:0};b.classList.remove('on');tick(true);};
+ b.addEventListener('pointerup',up);b.addEventListener('pointercancel',up);b.addEventListener('lostpointercapture',up);}
+hold('bf',1,0);hold('bb',-1,0);hold('bl',0,1);hold('br',0,-1);
+for(let i=0;i<4;i++){hold('t'+i+'f',0,0,i+1,1);hold('t'+i+'b',0,0,i+1,-1);}
+function stopAll(){keys={};btn={x:0,w:0,m:0,d:0};document.querySelectorAll('#pad button,.wt').forEach(b=>b.classList.remove('on'));tick(true);}
 $('stop').onclick=stopAll;$('zero').onclick=()=>zeroReq=true;
 $('sp').oninput=()=>$('spv').textContent=$('sp').value;
 addEventListener('keydown',e=>{if(e.code=='Space'){stopAll();e.preventDefault();return;}keys[e.code]=1;});
 addEventListener('keyup',e=>{delete keys[e.code];});
-addEventListener('blur',stopAll);
+addEventListener('blur',stopAll);document.addEventListener('visibilitychange',stopAll);
 function compute(){
- let kx=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
- let ky=(keys.KeyA||keys.ArrowLeft?1:0)-(keys.KeyD||keys.ArrowRight?1:0);
- let kw=(keys.KeyQ?1:0)-(keys.KeyE?1:0);
- vx=kx||-joy.y; vy=ky||-joy.x; w=kw||rot;}
+ const kx=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+ const kw=(keys.KeyA||keys.ArrowLeft?1:0)-(keys.KeyD||keys.ArrowRight?1:0);
+ vx=kx||btn.x; w=kx?0:(kw||btn.w); if(vx)w=0; vy=0; mi=btn.m; md=btn.d; if(vx||w){mi=0;md=0;}}   // одна дія за раз
 const f=v=>v.toFixed(2);
-async function tick(){
- if(busy)return;busy=true;compute();
- let q=`/api?vx=${f(vx)}&vy=${f(vy)}&w=${f(w)}&s=${$('sp').value/100}&since=${since}`;if(zeroReq){q+='&zero=1';zeroReq=false;}
- try{const r=await fetch(q,{cache:'no-store'});const j=await r.json();
+async function tick(now){
+ if(busy&&!now)return;busy=true;compute();
+ let q=`/api?vx=${f(vx)}&vy=${f(vy)}&w=${f(w)}&m=${mi}&md=${md}&s=${$('sp').value/100}&since=${since}`;if(zeroReq){q+='&zero=1';zeroReq=false;}
+ const ac=new AbortController(),to=setTimeout(()=>ac.abort(),600);   // завислий запит не блокує наступні
+ try{const r=await fetch(q,{cache:'no-store',signal:ac.signal});const j=await r.json();clearTimeout(to);
   if(boot!==j.boot){addLog((boot===null?'=== СТАРТ ESP32':'=== ПЕРЕЗАПУСК ESP32')+', причина: '+j.reason+' ===','rb');boot=j.boot;since=0;reason=j.reason;busy=false;return;}
-  for(const [id,ms,t] of j.lines){addLog('['+(ms/1000).toFixed(1).padStart(7)+'] '+t);since=id;}
+  for(const [id,ms,t] of j.lines){if(id<=since)continue;addLog('['+(ms/1000).toFixed(1).padStart(7)+'] '+t);since=id;}
   const vc=j.vb<6.0?'bad':j.vb<6.4?'warn':'ok';
   $('vb').innerHTML=`<span class="${vc}">${j.vb.toFixed(2)} В</span> <small>≈${Math.max(0,Math.min(100,(j.vb-6.0)/2.4*100)).toFixed(0)} %</small>`;
   $('vmin').textContent=j.vmin>50?'–':j.vmin.toFixed(2)+' В';
@@ -288,7 +334,7 @@ async function tick(){
   $('st').innerHTML=`<span class="ok">● онлайн</span> · ${j.ip} · аптайм ${Math.round(j.up/1000)} с · Wi-Fi ${j.rssi} dBm · старт: ${reason}`;
  }catch(e){$('st').innerHTML='<span class="bad">● немає зв\'язку</span> — ESP32 вимкнений або перезапускається';}
  busy=false;}
-setInterval(tick,100);
+setInterval(()=>tick(false),100);
 </script></body></html>)HTML";
 
 static void jsonEsc(String &out, const char *s) {
@@ -309,10 +355,12 @@ static void handleApi() {
   if (server.hasArg("vx")) {
     cmdVx = argF("vx", -1, 1); cmdVy = argF("vy", -1, 1); cmdW = argF("w", -1, 1);
     cmdScale = argF("s", 0, 1);
+    cmdMotor = server.hasArg("m") ? (int8_t)server.arg("m").toInt() : 0;
+    cmdMotorDir = server.hasArg("md") ? (int8_t)server.arg("md").toInt() : 0;
     lastCmdMs = millis();
   }
   if (server.hasArg("zero")) {
-    for (int i = 0; i < 4; i++) encCount[i] = 0;
+    encZeroReq = true;
     logf("Енкодери обнулено");
   }
   uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0;
@@ -349,14 +397,14 @@ static void handleApi() {
 
 // ===================== Wi-Fi =====================
 static volatile bool gotIp = false;
+static volatile bool everConnected = false;   // хоч раз підключались до мережі після старту
 static bool mdnsStarted = false;
 static uint32_t wifiStartMs;
 
 static void onWiFi(WiFiEvent_t e, WiFiEventInfo_t info) {
   switch (e) {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP: gotIp = true;
-      logf("Wi-Fi %s: IP %s  →  http://%s/  або  http://robot.local/", WIFI_SSID,
-           WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str()); break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP: gotIp = true; everConnected = true;
+      logf("Wi-Fi %s: IP %s, сигнал %d dBm", WIFI_SSID, WiFi.localIP().toString().c_str(), (int)WiFi.RSSI()); break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       if (gotIp) logf("Wi-Fi: відключено (код %d), перепідключаюсь…", (int)info.wifi_sta_disconnected.reason);
       gotIp = false; break;
@@ -375,20 +423,17 @@ void setup() {
   delay(200);
   logf("Старт ESP32. Причина: %s", bootReason);
 
-  pinMode(PIN_TXS_OE, OUTPUT); digitalWrite(PIN_TXS_OE, HIGH);   // TXS0108E увімкнути до переривань
+  pinMode(PIN_TXS_OE, OUTPUT); digitalWrite(PIN_TXS_OE, HIGH);   // TXS0108E — лінії енкодерів
   delay(5);
-  for (int i = 0; i < 4; i++) {
-    pinMode(M[i].encA, INPUT); pinMode(M[i].encB, INPUT);
-    encPrev[i] = (digitalRead(M[i].encA) << 1) | digitalRead(M[i].encB);
-    attachInterrupt(digitalPinToInterrupt(M[i].encA), ISR[i], CHANGE);
-    attachInterrupt(digitalPinToInterrupt(M[i].encB), ISR[i], CHANGE);
-  }
+  encInit();
+  logf("Енкодери: лічильник PCNT увімкнено");
 
   analogSetPinAttenuation(PIN_VBAT, ADC_11db);
   analogSetPinAttenuation(PIN_ACS, ADC_11db);
   acsZeroMv = readMv(PIN_ACS, 200) * 2.0f;                      // мотори стоять — це нуль струму
   logf("Нуль ACS712: %.0f мВ (очікується ≈2500)", acsZeroMv);
-  if (acsZeroMv < 2000 || acsZeroMv > 3000) { logf("Нуль ACS712 дивний — беру 2500 мВ"); acsZeroMv = 2500; }
+  if (acsZeroMv < 2000 || acsZeroMv > 3000) logf("Нуль ACS712 не 2500 мВ — перевір 5 В на ACS712 (Vcc/2 = нуль)");
+  if (acsZeroMv < 500 || acsZeroMv > 4500) acsZeroMv = 2500;   // зовсім неправдоподібно — беремо типовий
   vbat = readMv(PIN_VBAT, 32) * 4.0f / 1000.0f;
   logf("Батарея: %.2f В", vbat);
 
@@ -410,14 +455,16 @@ void setup() {
 
 void loop() {
   server.handleClient();
-  if (!gotIp && !apMode && millis() - wifiStartMs > 12000) {      // мережі немає — своя точка доступу
+  if (!everConnected && !apMode && millis() - wifiStartMs > 12000) {   // мережі не було з самого старту — своя точка доступу
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
     WiFi.softAP("kleban_ros", "12345678");
     apMode = true;
-    logf("Мережу %s не знайдено. Точка доступу kleban_ros / 12345678 → http://192.168.4.1/", WIFI_SSID);
+    logf("Немає %s. Своя мережа kleban_ros, http://192.168.4.1/", WIFI_SSID);
   }
+  static uint32_t rssiMs = 0;                                      // раз на 10 с — якість Wi-Fi у лог
+  if (gotIp && millis() - rssiMs > 10000) { rssiMs = millis(); logf("Wi-Fi сигнал %d dBm", (int)WiFi.RSSI()); }
   if ((gotIp || apMode) && !mdnsStarted) {
     mdnsStarted = MDNS.begin("robot");
     if (mdnsStarted) MDNS.addService("http", "tcp", 80);

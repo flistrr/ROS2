@@ -1,4 +1,4 @@
-<!-- ПРЕВ'Ю інтерфейсу з тестовими даними, згенеровано з src/main.cpp -->
+<!-- ПРЕВ'Ю з тестовими даними, згенеровано з src/main.cpp -->
 <!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>Робот: пульт</title>
 <style>
@@ -8,8 +8,8 @@
 main{display:flex;flex-wrap:wrap;gap:12px;padding:12px}
 .card{background:#1b1b1b;border:1px solid #333;border-radius:10px;padding:12px;flex:1 1 300px}
 h3{margin:0 0 8px;font-size:15px;color:#aaa;font-weight:600}
-#joy{width:240px;height:240px;border-radius:50%;background:#262626;border:2px solid #444;position:relative;margin:8px auto;touch-action:none}
-#knob{width:80px;height:80px;border-radius:50%;background:#4a7;position:absolute;left:80px;top:80px;pointer-events:none}
+#pad{display:grid;grid-template-columns:repeat(3,84px);grid-template-rows:repeat(2,84px);gap:10px;justify-content:center;margin:10px 0}
+#pad button{font-size:34px;padding:0}
 .row{display:flex;gap:8px;justify-content:center;margin:8px 0}
 button{font-size:22px;padding:12px 18px;border-radius:8px;border:1px solid #555;background:#2a2a2a;color:#eee;touch-action:none}
 button.on{background:#4a7}
@@ -25,11 +25,11 @@ input[type=range]{width:100%}
 <div id="st">Підключення…</div>
 <main>
 <div class="card"><h3>Керування</h3>
- <div id="joy"><div id="knob"></div></div>
- <div class="row"><button id="ccw">⟲</button><button id="cw">⟳</button></div>
- <div>Швидкість: <b id="spv">50</b> %<input id="sp" type="range" min="10" max="100" value="50"></div>
+ <div id="pad"><span></span><button id="bf">▲</button><span></span>
+  <button id="bl">⟲</button><button id="bb">▼</button><button id="br">⟳</button></div>
+ <div>Швидкість: <b id="spv">70</b> %<input id="sp" type="range" min="30" max="100" step="5" value="70"></div>
  <button id="stop">СТОП (пробіл)</button>
- <small>Клавіатура: W A S D — рух, Q E — поворот. Відпустив — стоп.</small>
+ <small>Тримай кнопку — їде, відпустив — стоп. Клавіатура: W/↑ вперед, S/↓ назад, A/← поворот вліво, D/→ поворот вправо.</small>
 </div>
 <div class="card"><h3>Живлення</h3><div class="kv">
  <span>Батарея</span><span class="big" id="vb">–</span>
@@ -40,6 +40,7 @@ input[type=range]{width:100%}
  <span>Нуль ACS712</span><span id="az">–</span>
 </div></div>
 <div class="card"><h3>Колеса (вигляд зверху, перед — угорі)</h3><div id="robot"></div>
+ <small>Тест одного колеса: тримай ▲ / ▼ під назвою колеса.</small>
  <div class="row"><button id="zero" style="font-size:15px">Обнулити енкодери</button></div>
  <small>ШІМ — що подається на мотор; імп — лічильник енкодера; імп/с — швидкість.<br>При «вперед» усі імп/с мають бути додатні.</small>
 </div>
@@ -47,52 +48,46 @@ input[type=range]{width:100%}
 </main>
 <script>
 // ПРЕВ'Ю: імітація ESP32 (у прошивці цього немає)
-(function(){let t0=Date.now(),id=0,c=[0,0,0,0],sent=false;const L=[
-'Старт ESP32. Причина: увімкнення живлення','Нуль ACS712: 2507 мВ (очікується ≈2500)','Батарея: 7.86 В',
-'Wi-Fi: підключаюсь до Hardware…','Wi-Fi Hardware: IP 192.168.1.57  →  http://192.168.1.57/  або  http://robot.local/','Пульт підключено'];
+(function(){let t0=Date.now(),c=[0,0,0,0];const L=['Старт ESP32. Причина: увімкнення живлення','Wi-Fi Hardware: IP 192.168.17.245, сигнал -55 dBm','Пульт готовий (отримано «стоп»)'];
 window.fetch=async(u)=>{const p=new URLSearchParams(u.split('?')[1]);const vx=+p.get('vx'),vy=+p.get('vy'),w=+p.get('w'),s=+p.get('s');
- let t=[vx-vy-w,vx+vy-w,vx-vy+w,vx+vy+w];const m=Math.max(1,...t.map(Math.abs));t=t.map(v=>v/m*s);
- if(p.get('zero'))c=[0,0,0,0];const r=t.map(v=>Math.round(v*1400));for(let i=0;i<4;i++)c[i]+=Math.round(r[i]/10);
- const mv=t.some(v=>Math.abs(v)>0.02),lines=[];const sn=+p.get('since');L.forEach((x,i)=>{if(i+1>sn)lines.push([i+1,200+i*900,x]);});
- const j={boot:'1a2b3c4d',up:Date.now()-t0+8000,rssi:-54,ip:'192.168.1.57',reason:'увімкнення живлення',
-  vb:mv?7.52:7.86,vmin:7.41,ia:mv?1.85+Math.random()*0.2:0.12,ipk:3.47,mah:42.6,az:2507,
+ let t=[vx-vy-w,vx+vy-w,vx-vy+w,vx+vy+w];const mi=+p.get('m'),md=+p.get('md');if(mi&&md){t=[0,0,0,0];t[mi-1]=md;}const m=Math.max(1,...t.map(Math.abs));t=t.map(v=>v/m*s);
+ const r=t.map(v=>Math.round(v*1400));for(let i=0;i<4;i++)c[i]+=Math.round(r[i]/10);const sn=+p.get('since'),lines=[];
+ L.forEach((x,i)=>{if(i+1>sn)lines.push([i+1,200+i*900,x]);});
+ const j={boot:'1a2b3c4d',up:Date.now()-t0+8000,rssi:-55,ip:'192.168.17.245',reason:'увімкнення живлення',vb:8.21,vmin:8.05,ia:t.some(Math.abs)?1.6:0.05,ipk:2.1,mah:12,az:1789,
   d:t.map(v=>Math.round(v*100)),c:c.slice(),r,lines};return{json:async()=>j};};})();
 </script><script>
 const $=id=>document.getElementById(id);
-let vx=0,vy=0,w=0,keys={},joy={x:0,y:0},rot=0,boot=null,since=0,reason='',busy=false,zeroReq=false;
+let vx=0,vy=0,w=0,mi=0,md=0,keys={},btn={x:0,w:0,m:0,d:0},boot=null,since=0,reason='',busy=false,zeroReq=false;
 const NAMES=['M1 лів. перед','M4 прав. перед','M2 лів. зад','M3 прав. зад'],ORD=[0,3,1,2];
-$('robot').innerHTML=ORD.map(i=>`<div class="wh"><b>${NAMES[ORD.indexOf(i)]}</b><div class="bar"><i id="b${i}"></i></div>ШІМ <span id="d${i}">0</span>%<br>імп <span id="c${i}">0</span><br>імп/с <span id="r${i}">0</span></div>`).join('');
+$('robot').innerHTML=ORD.map(i=>`<div class="wh"><b>${NAMES[ORD.indexOf(i)]}</b><div class="bar"><i id="b${i}"></i></div>ШІМ <span id="d${i}">0</span>%<br>імп <span id="c${i}">0</span><br>імп/с <span id="r${i}">0</span>
+ <div class="row" style="margin:6px 0 0"><button class="wt" id="t${i}f" style="font-size:16px;padding:6px 14px">▲</button><button class="wt" id="t${i}b" style="font-size:16px;padding:6px 14px">▼</button></div></div>`).join('');
 function addLog(t,c){const L=$('log'),d=document.createElement('div');d.textContent=t;if(c)d.className=c;L.appendChild(d);
  while(L.childNodes.length>1000)L.removeChild(L.firstChild);L.scrollTop=L.scrollHeight;}
-// джойстик
-const J=$('joy'),K=$('knob');
-function joyMove(e){const r=J.getBoundingClientRect(),R=r.width/2;let x=(e.clientX-r.left-R)/(R-40),y=(e.clientY-r.top-R)/(R-40);
- const m=Math.hypot(x,y);if(m>1){x/=m;y/=m;}joy={x,y};K.style.left=(80+x*(R-40))+'px';K.style.top=(80+y*(R-40))+'px';}
-function joyEnd(){joy={x:0,y:0};K.style.left='80px';K.style.top='80px';}
-J.addEventListener('pointerdown',e=>{J.setPointerCapture(e.pointerId);joyMove(e);});
-J.addEventListener('pointermove',e=>{if(e.buttons||e.pointerType=='touch')joyMove(e);});
-J.addEventListener('pointerup',joyEnd);J.addEventListener('pointercancel',joyEnd);
-function hold(id,v){const b=$(id);b.addEventListener('pointerdown',e=>{b.setPointerCapture(e.pointerId);rot=v;b.classList.add('on');});
- const up=()=>{rot=0;b.classList.remove('on');};b.addEventListener('pointerup',up);b.addEventListener('pointercancel',up);}
-hold('ccw',1);hold('cw',-1);
-function stopAll(){keys={};joyEnd();rot=0;}
+// кнопки: тримаєш — їде (тільки вперед/назад/поворот, без руху боком)
+function hold(id,x,w,m=0,d=0){const b=$(id);
+ b.addEventListener('pointerdown',e=>{try{b.setPointerCapture(e.pointerId);}catch(_){}btn={x,w,m,d};b.classList.add('on');tick(true);});
+ const up=()=>{btn={x:0,w:0,m:0,d:0};b.classList.remove('on');tick(true);};
+ b.addEventListener('pointerup',up);b.addEventListener('pointercancel',up);b.addEventListener('lostpointercapture',up);}
+hold('bf',1,0);hold('bb',-1,0);hold('bl',0,1);hold('br',0,-1);
+for(let i=0;i<4;i++){hold('t'+i+'f',0,0,i+1,1);hold('t'+i+'b',0,0,i+1,-1);}
+function stopAll(){keys={};btn={x:0,w:0,m:0,d:0};document.querySelectorAll('#pad button,.wt').forEach(b=>b.classList.remove('on'));tick(true);}
 $('stop').onclick=stopAll;$('zero').onclick=()=>zeroReq=true;
 $('sp').oninput=()=>$('spv').textContent=$('sp').value;
 addEventListener('keydown',e=>{if(e.code=='Space'){stopAll();e.preventDefault();return;}keys[e.code]=1;});
 addEventListener('keyup',e=>{delete keys[e.code];});
-addEventListener('blur',stopAll);
+addEventListener('blur',stopAll);document.addEventListener('visibilitychange',stopAll);
 function compute(){
- let kx=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
- let ky=(keys.KeyA||keys.ArrowLeft?1:0)-(keys.KeyD||keys.ArrowRight?1:0);
- let kw=(keys.KeyQ?1:0)-(keys.KeyE?1:0);
- vx=kx||-joy.y; vy=ky||-joy.x; w=kw||rot;}
+ const kx=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+ const kw=(keys.KeyA||keys.ArrowLeft?1:0)-(keys.KeyD||keys.ArrowRight?1:0);
+ vx=kx||btn.x; w=kx?0:(kw||btn.w); if(vx)w=0; vy=0; mi=btn.m; md=btn.d; if(vx||w){mi=0;md=0;}}   // одна дія за раз
 const f=v=>v.toFixed(2);
-async function tick(){
- if(busy)return;busy=true;compute();
- let q=`/api?vx=${f(vx)}&vy=${f(vy)}&w=${f(w)}&s=${$('sp').value/100}&since=${since}`;if(zeroReq){q+='&zero=1';zeroReq=false;}
- try{const r=await fetch(q,{cache:'no-store'});const j=await r.json();
+async function tick(now){
+ if(busy&&!now)return;busy=true;compute();
+ let q=`/api?vx=${f(vx)}&vy=${f(vy)}&w=${f(w)}&m=${mi}&md=${md}&s=${$('sp').value/100}&since=${since}`;if(zeroReq){q+='&zero=1';zeroReq=false;}
+ const ac=new AbortController(),to=setTimeout(()=>ac.abort(),600);   // завислий запит не блокує наступні
+ try{const r=await fetch(q,{cache:'no-store',signal:ac.signal});const j=await r.json();clearTimeout(to);
   if(boot!==j.boot){addLog((boot===null?'=== СТАРТ ESP32':'=== ПЕРЕЗАПУСК ESP32')+', причина: '+j.reason+' ===','rb');boot=j.boot;since=0;reason=j.reason;busy=false;return;}
-  for(const [id,ms,t] of j.lines){addLog('['+(ms/1000).toFixed(1).padStart(7)+'] '+t);since=id;}
+  for(const [id,ms,t] of j.lines){if(id<=since)continue;addLog('['+(ms/1000).toFixed(1).padStart(7)+'] '+t);since=id;}
   const vc=j.vb<6.0?'bad':j.vb<6.4?'warn':'ok';
   $('vb').innerHTML=`<span class="${vc}">${j.vb.toFixed(2)} В</span> <small>≈${Math.max(0,Math.min(100,(j.vb-6.0)/2.4*100)).toFixed(0)} %</small>`;
   $('vmin').textContent=j.vmin>50?'–':j.vmin.toFixed(2)+' В';
@@ -103,5 +98,5 @@ async function tick(){
   $('st').innerHTML=`<span class="ok">● онлайн</span> · ${j.ip} · аптайм ${Math.round(j.up/1000)} с · Wi-Fi ${j.rssi} dBm · старт: ${reason}`;
  }catch(e){$('st').innerHTML='<span class="bad">● немає зв\'язку</span> — ESP32 вимкнений або перезапускається';}
  busy=false;}
-setInterval(tick,100);
+setInterval(()=>tick(false),100);
 </script></body></html>
